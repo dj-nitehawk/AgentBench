@@ -1,0 +1,17 @@
+{
+  "_doc": "Adapters for headless coding-agent CLIs. Placeholders: {prompt} {model} {effort}. A nested list is an optional group, dropped when any placeholder inside it is empty. 'parser' selects the output parser in bench.py. 'list_models' (optional) is a command whose output must contain the model id. Never add flags that bypass permission checks (e.g. --dangerously-skip-permissions): the auto-mode classifier blocks them, and they remove the safety net for agents running unattended.",
+  "claude": {
+    "run": ["claude", "-p", "{prompt}", "--model", "{model}", ["--effort", "{effort}"], "--permission-mode", "auto", "--output-format", "stream-json", "--verbose"],
+    "judge": ["claude", "-p", "{prompt}", "--model", "{model}", ["--effort", "{effort}"], "--permission-mode", "default", "--output-format", "json"],
+    "parser": "claude",
+    "list_models": null,
+    "notes": "Reports USD cost. Loads the user's global CLAUDE.md and MCP servers (real-world setup)."
+  },
+  "agy": {
+    "run": ["agy", "-p", "{prompt}", "--model", "{model}", ["--effort", "{effort}"], "--mode", "accept-edits", "--output-format", "stream-json"],
+    "judge": ["agy", "-p", "{prompt}", "--model", "{model}", ["--effort", "{effort}"], "--output-format", "json"],
+    "parser": "agy",
+    "list_models": ["agy", "models"],
+    "notes": "Antigravity CLI. Effort is usually part of the model id (gemini-4-neon-high), so leave effort empty. Reports tokens only, no cost. '--mode auto' is not available on every account; accept-edits still runs shell commands in print mode. Prompt must be a CLI argument (no stdin)."
+  }
+}
