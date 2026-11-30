@@ -11,12 +11,14 @@ Subcommands (run `bench.py <cmd> -h` for options):
   run         run all agents (arms of the same task+run run concurrently)
   evaluate    snapshot diffs, apply hidden tests, run hidden + regression commands
   judge       blind cross-judging with anonymized packets
-  report      aggregate results, write report.md/results.json, save suite history
+  report      aggregate results, write report.md/report.html/results.json, save suite history
+  html        re-render report.html from results.json and the verdict in report.md
   clean       delete clones (keeps logs, diffs and results)
 
 Stdlib only. All paths are absolute. The source repos are never modified.
 """
 import argparse, concurrent.futures as cf, datetime as dt, hashlib, json, os, random, re, shutil, subprocess, sys, time
+from html import escape as esc
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent
@@ -720,6 +722,7 @@ def cmd_report(a):
         jsave(hp, hist); log(f"saved history {hp}")
     (work / "report.md").write_text(render_report(results, s))
     print((work / "report.md").read_text())
+    cmd_html(a)
 
 def render_report(R, s):
     arms = R["arms"]; ids = list(arms)
@@ -784,6 +787,197 @@ def render_report(R, s):
     return "\n".join(L)
 
 
+# ---------------------------------------------------------------- html infographic
+PALETTE = ["#6366f1", "#f59e0b", "#10b981", "#ef4444", "#0ea5e9", "#a855f7"]
+VERDICT_PLACEHOLDER = "_(to be written by the agent running the skill)_"
+
+def md_inline(t):
+    t = esc(t)
+    t = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", t)
+    return re.sub(r"`(.+?)`", r"<code>\1</code>", t)
+
+def md_blocks(t):
+    out = []
+    for b in re.split(r"\n\s*\n", t.strip()):
+        lines = b.splitlines()
+        if all(l.lstrip().startswith(("- ", "* ")) for l in lines):
+            out.append("<ul>" + "".join(f"<li>{md_inline(l.lstrip()[2:])}</li>" for l in lines) + "</ul>")
+        else:
+            out.append(f"<p>{md_inline(' '.join(lines))}</p>")
+    return "".join(out)
+
+def report_verdict(work):
+    p = Path(work) / "report.md"
+    m = re.search(r"^## Verdict\s*\n(.*)", p.read_text(), re.S | re.M) if p.exists() else None
+    v = m.group(1).strip() if m else ""
+    return "" if v in ("", VERDICT_PLACEHOLDER) else v
+
+def render_html(R, verdict):
+    arms = R["arms"]; ids = list(arms); judges = R["plan"]["judges"]; runs_n = R["plan"]["runs"]
+    col = {i: PALETTE[n % len(PALETTE)] for n, i in enumerate(ids)}
+    judge_mean = lambda a: mean([v.get("overall") for v in a["judge"].values()])
+    pct = lambda k: (lambda a: a[k] * 100 if a.get(k) is not None and a["fix_runs"] else None)
+
+    def name(i, harness=True):
+        model, _, via = arms[i]["label"].partition(" via ")
+        return (f'<span class="who" title="{esc(arms[i]["label"])}"><span class="sw" style="--c:{col[i]}"></span><span><b>{esc(model)}</b>'
+                + (f"<small>via {esc(via)}</small>" if harness and via else "") + "</span></span>")
+
+    def row(group, label, f, nd, pre="", suf="", better="high", scale=None, lead=None, tag=lambda i: "", sub=False):
+        return dict(group=group, label=label, f=f, nd=nd, pre=pre, suf=suf, better=better, scale=scale, lead=lead, tag=tag, sub=sub)
+    J = "Blind judges (out of 10)"
+    rows = [row("Correctness", "Hidden tests passed", pct("hidden_pass_rate"), 0, suf="%", scale=100, lead="Most correct"),
+            row("Correctness", "Regression suites passed", pct("regression_pass_rate"), 0, suf="%", scale=100),
+            row("Correctness", "Review: defects found", lambda a: a.get("review_defects_found_mean"), 1, lead="Best reviewer"),
+            row("Correctness", "Review: false positives", lambda a: a.get("review_false_positives_mean"), 1, better="low"),
+            row(J, "Mean of all judges", judge_mean, 1, scale=10, lead="Judges' favorite"),
+            *[row(J, esc(j["label"]), lambda a, j=j: a["judge"].get(j["id"], {}).get("overall"), 1, scale=10, sub=True,
+                  tag=lambda i, j=j: '<em>self</em>' if arms[i]["judge"].get(j["id"], {}).get("self") else "") for j in judges],
+            row("Efficiency", "Wall time", lambda a: a["wall_s_total"] / 60, 0, suf=" min", better="low", lead="Fastest"),
+            row("Efficiency", "Cost", lambda a: a["cost_usd"], 2, pre="$", better="low", lead="Cheapest"),
+            row("Efficiency", "Output tokens", lambda a: a["output_tokens"] or None, 0, better="low", lead="Fewest tokens")]
+
+    def best_of(vals, better):
+        got = [v for v in vals.values() if v is not None]
+        if len(got) < 2 or len(set(got)) == 1: return None
+        return (min if better == "low" else max)(got)
+
+    # scoreboard
+    chips = {i: [] for i in ids}; board = ""; group = None
+    for r in rows:
+        vals = {i: r["f"](arms[i]) for i in ids}
+        got = [v for v in vals.values() if v is not None]
+        if not got: continue
+        top = r["scale"] or max(got) or 1; best = best_of(vals, r["better"])
+        winners = [i for i, v in vals.items() if v is not None and v == best]
+        if r["lead"] and len(winners) == 1: chips[winners[0]].append(r["lead"])
+        if r["group"] != group:
+            group = r["group"]; board += f'<tr class="grp"><td colspan="{len(ids) + 1}">{group}</td></tr>'
+        board += f'<tr><th class="{"sub" if r["sub"] else ""}">{r["label"]}</th>' + "".join(
+            f'<td class="{"best" if i in winners else ""}" style="--c:{col[i]}"><span class="v">{fmt(v, r["nd"], r["pre"], r["suf"])}{r["tag"](i)}</span>'
+            f'<span class="bar"><span style="width:{min(v or 0, top) / top * 100:.0f}%"></span></span></td>' for i, v in vals.items()) + "</tr>"
+
+    # contestant cards
+    def card(i):
+        a = arms[i]; p = pct("hidden_pass_rate")(a)
+        big, cap = (fmt(p, 0, suf="%"), "hidden tests") if a["fix_runs"] else (fmt(a.get("review_defects_found_mean"), 1), "defects found")
+        tiles = [("Judges", fmt(judge_mean(a), 1), "/10"), ("Time", fmt(a["wall_s_total"] / 60, 0), "min"), ("Cost", fmt(a["cost_usd"], 2, pre="$"), "")]
+        return (f'<div class="card" style="--c:{col[i]}"><div class="ring" style="--p:{p or 0:.0f}"><div><b>{big}</b><small>{cap}</small></div></div>'
+                f'<div class="cbody">{name(i)}<div class="tiles">' + "".join(f"<div><small>{k}</small><b>{v}<span>{u}</span></b></div>" for k, v, u in tiles)
+                + '</div><div class="badges">' + "".join(f"<span>{esc(c)}</span>" for c in chips[i]) + "</div></div></div>")
+    cards = "".join(card(i) for i in ids)
+
+    # per task
+    def cell(r):
+        tip = f'run {r["run"]}, {fmt(r["wall_s"], 0, suf="s")}'
+        if r["kind"] == "review":
+            found = mean([len(v.get("defects_found") or []) for v in r["judges"].values()])
+            cls, txt = ("bad", "edited files") if r["modified_files"] else ("ok", f"{fmt(found, 1)} found")
+        elif r["hidden_pass"] is None: cls, txt = "na", "n/a"
+        elif not r["hidden_pass"]: cls, txt = "bad", "&#10007; fail"
+        elif r["regression_pass"] is False: cls, txt = "warn", "&#9888; regression"
+        else: cls, txt = "ok", "&#10003; pass"
+        return f'<span class="st {cls}" title="{tip}">{txt}</span>'
+    tasks = ""
+    for tid in R["plan"]["tasks"]:
+        tr = sorted([r for r in R["runs"] if r["task"] == tid], key=lambda r: r["run"])
+        kind = tr[0]["kind"] if tr else ""
+        tasks += f"<tr><th>{esc(tid)}<small>{esc(kind)}</small></th>" + "".join("<td>" + "".join(cell(r) for r in tr if r["arm"] == i) + "</td>" for i in ids) + "</tr>"
+    mini = "".join(f"<th>{name(i, harness=False)}</th>" for i in ids)
+
+    # judge criteria as a dot plot
+    crits = sorted({c for i in ids for c in arms[i]["criteria_mean_all_judges"]} - {"overall"})
+    allv = [arms[i]["criteria_mean_all_judges"].get(c) for i in ids for c in crits]; allv = [v for v in allv if v is not None]
+    lo = max(0, int(min(allv)) - 1) if allv else 0
+    crit = ""
+    for c in crits:
+        vals = {i: arms[i]["criteria_mean_all_judges"].get(c) for i in ids}; best = best_of(vals, "high")
+        dots = "".join(f'<span class="dot{" top" if v == best else ""}" style="--c:{col[i]};left:{(v - lo) / (10 - lo) * 100:.1f}%" title="{esc(arms[i]["label"])}: {fmt(v, 1)}"></span>'
+                       for i, v in vals.items() if v is not None)
+        nums = "".join(f'<b style="color:{col[i]}">{fmt(v, 1)}</b>' for i, v in vals.items())
+        crit += f'<div class="crit"><span>{esc(c.replace("_", " ").capitalize())}</span><span class="rail">{dots}</span><span class="nums">{nums}</span></div>'
+
+    g = R.get("guard", {}); notes = []
+    notes.append("Single run, so small gaps may be noise" if runs_n == 1 else "Gaps below the run-to-run spread are noise")
+    if any(v.get("self") for a in arms.values() for v in a["judge"].values()): notes.append("<em>self</em> marks a judge scoring its own model")
+    notes.append("Tokens use each CLI's own accounting")
+    if any(a["cost_usd"] is None for a in arms.values()): notes.append("n/a cost means the CLI reports none")
+    dates = [v for v in R["task_dates"].values() if v]
+    if dates: notes.append(f"Task commits {min(dates)} to {max(dates)}; older than a model's cutoff may be contaminated")
+    warn = ('<div class="alert">&#9888; Integrity warning: real repos were changed or referenced during the run. See report.md.</div>'
+            if g.get("real_repos_changed") or g.get("log_references_to_real_repos") else "")
+
+    verdict_html = md_blocks(verdict) if verdict else '<p class="pending">Verdict pending.</p>'
+    css = """
+:root{--bg:#f3f4f8;--fg:#141824;--mut:#6b7385;--card:#fff;--line:#e6e8ef;--track:#eceef4;--ok:#15a05a;--bad:#e0423a;--warn:#e08a0b;--shadow:0 1px 2px #1018280d,0 4px 16px #1018280f}
+@media (prefers-color-scheme:dark){:root{--bg:#0d0f15;--fg:#eceef4;--mut:#8f97a8;--card:#161922;--line:#262a36;--track:#232733;--shadow:0 1px 2px #0006,0 6px 20px #0005}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;font-feature-settings:"tnum";color:var(--fg);
+ background:radial-gradient(1200px 400px at 10% -10%,#6366f126,transparent 60%),radial-gradient(900px 400px at 100% 0,#f59e0b1a,transparent 60%),var(--bg);min-height:100vh}
+main{max-width:1240px;margin:auto;padding:22px 22px 16px}
+.hero{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-end;gap:10px 20px;margin-bottom:14px}
+.eyebrow,h2,.label{font-size:11px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--mut)}
+h1{margin:2px 0 0;font-size:26px;letter-spacing:-.02em;background:linear-gradient(90deg,var(--fg),#6366f1);-webkit-background-clip:text;background-clip:text;color:transparent}
+.meta{display:flex;flex-wrap:wrap;gap:6px}.meta span{background:var(--card);border:1px solid var(--line);border-radius:99px;padding:3px 11px;font-size:12px;color:var(--mut)}.meta b{color:var(--fg);font-weight:600}
+.panel,.card,.verdict{background:var(--card);border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow)}
+.verdict{position:relative;padding:12px 18px 12px 22px;overflow:hidden}.verdict::before{content:"";position:absolute;inset:0 auto 0 0;width:4px;background:linear-gradient(#6366f1,#a855f7)}
+.verdict .label{color:#6366f1}.verdict p,.verdict ul{margin:4px 0}.verdict ul{padding-left:18px}.verdict li::marker{color:#6366f1}.pending{color:var(--mut);font-style:italic}
+code{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--track);border-radius:5px;padding:1px 5px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px;margin:12px 0}
+.card{display:flex;gap:18px;align-items:center;padding:14px 18px;background:linear-gradient(135deg,color-mix(in srgb,var(--c) 9%,var(--card)),var(--card) 55%)}
+.ring{--sz:104px;flex:none;width:var(--sz);height:var(--sz);border-radius:50%;display:grid;place-items:center;position:relative;
+ background:conic-gradient(var(--c) calc(var(--p)*1%),var(--track) 0)}
+.ring::before{content:"";position:absolute;inset:9px;border-radius:50%;background:var(--card)}
+.ring>div{position:relative;text-align:center;line-height:1.1}.ring b{display:block;font-size:26px;font-weight:800;color:var(--c);letter-spacing:-.02em}.ring small{font-size:10px;color:var(--mut)}
+.cbody{flex:1;min-width:0}.who{display:inline-flex;align-items:center;gap:8px;min-width:0}.who>span:last-child{display:flex;flex-direction:column;line-height:1.2;min-width:0}
+.who b{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.who small{color:var(--mut);font-size:11px;font-weight:400}
+.sw{flex:none;width:10px;height:10px;border-radius:3px;background:var(--c);box-shadow:0 0 0 3px color-mix(in srgb,var(--c) 22%,transparent)}
+.card .who b{font-size:15px}
+.tiles{display:flex;gap:8px;margin:10px 0 8px}.tiles div{flex:1;background:var(--track);border-radius:10px;padding:5px 10px}
+.tiles small{display:block;font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:var(--mut)}.tiles b{font-size:16px}.tiles b span{font-size:11px;color:var(--mut);font-weight:500;margin-left:2px}
+.badges{display:flex;flex-wrap:wrap;gap:5px}.badges span{font-size:11px;font-weight:600;padding:2px 9px;border-radius:99px;color:var(--c);background:color-mix(in srgb,var(--c) 14%,transparent);border:1px solid color-mix(in srgb,var(--c) 35%,transparent)}
+.badges span::before{content:"\\2605";font-size:10px;margin-right:4px}
+.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px}.side{display:grid;gap:14px;align-content:start;min-width:0}@media (max-width:1080px){.cols{grid-template-columns:minmax(0,1fr)}}
+.panel{padding:12px 16px;min-width:0;overflow-x:auto}h2{margin:0 0 6px}
+table{width:100%;border-collapse:collapse}th,td{padding:4px 8px;text-align:left;font-size:13px;vertical-align:middle}thead th{padding-bottom:8px;font-size:12px}
+tbody tr:not(.grp)+tr:not(.grp)>*{border-top:1px solid var(--line)}tbody th{font-weight:500;color:var(--mut)}.side .who b{white-space:normal}tbody th small{display:block;font-size:10px;opacity:.7}
+th.sub{padding-left:20px;font-size:12px}th.sub::before{content:"\\21B3  ";opacity:.5}
+tr.grp td{padding:8px 8px 2px;font-size:10px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--mut)}
+.v{display:flex;align-items:center;gap:4px;font-weight:600}td.best .v{color:var(--c);font-weight:800}td.best .v::after{content:"\\2605";color:#f5a524;font-size:12px}
+.bar{display:block;height:6px;border-radius:99px;background:var(--track);overflow:hidden;margin-top:3px}
+.bar span{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,color-mix(in srgb,var(--c) 45%,transparent),var(--c))}
+em{font-style:normal;font-size:10px;font-weight:600;color:var(--mut);border:1px solid var(--line);border-radius:5px;padding:0 4px}
+.st{display:inline-block;border-radius:99px;padding:2px 10px;margin:1px 4px 1px 0;font-size:12px;font-weight:600;white-space:nowrap;
+ color:var(--k);background:color-mix(in srgb,var(--k) 14%,transparent);border:1px solid color-mix(in srgb,var(--k) 30%,transparent)}
+.ok{--k:var(--ok)}.bad{--k:var(--bad)}.warn{--k:var(--warn)}.na{--k:var(--mut)}
+.crit{display:grid;grid-template-columns:118px 1fr auto;gap:12px;align-items:center;padding:5px 0}.crit+.crit{border-top:1px solid var(--line)}.crit>span:first-child{color:var(--mut);font-size:13px}
+.rail{position:relative;height:6px;border-radius:99px;background:var(--track)}
+.dot{position:absolute;top:50%;width:12px;height:12px;border-radius:50%;transform:translate(-50%,-50%);background:var(--c);border:2px solid var(--card);box-shadow:0 0 0 1px var(--c)}
+.dot.top{width:15px;height:15px;box-shadow:0 0 0 1px var(--c),0 0 10px color-mix(in srgb,var(--c) 60%,transparent)}
+.nums{display:flex;gap:10px;font-size:12px;min-width:64px;justify-content:flex-end}
+.axis{display:flex;justify-content:space-between;font-size:10px;color:var(--mut);margin:2px 0 0 130px;padding-right:76px}
+.alert{margin-top:12px;border-radius:12px;padding:9px 14px;font-weight:600;color:var(--bad);background:color-mix(in srgb,var(--bad) 12%,var(--card));border:1px solid color-mix(in srgb,var(--bad) 40%,transparent)}
+footer{display:flex;flex-wrap:wrap;gap:4px 22px;color:var(--mut);font-size:11.5px;margin-top:12px}
+"""
+    critpanel = (f'<div class="panel"><h2>Judge criteria</h2>{crit}<div class="axis"><span>{lo}</span><span>10</span></div></div>' if crit else "")
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent benchmark: {esc(R['suite'])}</title><style>{css}</style></head><body><main>
+<header class="hero"><div><div class="eyebrow">Agent benchmark</div><h1>{esc(R['suite'])}</h1></div>
+<div class="meta"><span>{esc(R['date'])}</span><span><b>{len(R['plan']['tasks'])}</b> tasks &times; <b>{runs_n}</b> run(s)</span><span><b>{len(judges)}</b> blind judges</span></div></header>
+<section class="verdict"><div class="label">Verdict</div>{verdict_html}</section>{warn}
+<div class="cards">{cards}</div>
+<div class="cols"><div class="panel"><h2>Scoreboard</h2><table><thead><tr><th></th>{"".join(f"<th>{name(i)}</th>" for i in ids)}</tr></thead><tbody>{board}</tbody></table></div>
+<div class="side"><div class="panel"><h2>Per task</h2><table><thead><tr><th></th>{mini}</tr></thead><tbody>{tasks}</tbody></table></div>{critpanel}</div></div>
+<footer>{"".join(f"<span>{n}</span>" for n in notes)}<span>Details in report.md</span></footer>
+</main></body></html>"""
+
+def cmd_html(a):
+    work = Path(a.work); results = jload(work / "results.json")
+    if results is None: raise SystemExit(f"no results.json in {work}; run `report` first")
+    (work / "report.html").write_text(render_html(results, report_verdict(work)))
+    log(f"wrote {(work / 'report.html').resolve().as_uri()}")
+
+
 def cmd_clean(a):
     work = Path(a.work)
     shutil.rmtree(work / "runs", ignore_errors=True); shutil.rmtree(work / "judge" / "_cwd", ignore_errors=True)
@@ -804,7 +998,7 @@ def main():
     c.add_argument("--judge", action="append"); c.add_argument("--task", action="append"); c.add_argument("--runs", type=int, default=1)
     c.add_argument("--work"); c.add_argument("--workroot"); c.add_argument("--seed", type=int); c.add_argument("--timeout", type=int, default=3600)
     c.add_argument("--parallel", type=int, default=1, help="task groups run at once (1 = fairest timing)"); c.set_defaults(f=cmd_plan)
-    for name, fn in (("prepare", cmd_prepare), ("run", cmd_run), ("evaluate", cmd_evaluate), ("judge", cmd_judge), ("report", cmd_report), ("clean", cmd_clean)):
+    for name, fn in (("prepare", cmd_prepare), ("run", cmd_run), ("evaluate", cmd_evaluate), ("judge", cmd_judge), ("report", cmd_report), ("html", cmd_html), ("clean", cmd_clean)):
         c = sp.add_parser(name); c.add_argument("--work", required=True); c.add_argument("--force", action="store_true")
         c.add_argument("--timeout", type=int, default=1800); c.add_argument("--parallel", type=int, default=8); c.add_argument("--no-history", action="store_true")
         c.set_defaults(f=fn)

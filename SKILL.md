@@ -70,11 +70,11 @@ Builds one anonymized packet per task and run: solutions are shuffled into label
 ```
 $B report --work <W>
 ```
-Writes `results.json` and `report.md` in the work dir and saves a history entry in the suite (this feeds future estimates and baselines). Then:
+Writes `results.json`, `report.md` and `report.html` (a self-contained infographic of the key facts) in the work dir and saves a history entry in the suite (this feeds future estimates and baselines). Then:
 
 1. Read `report.md`, the judge rationales and a sample of the diffs. Look for patterns the numbers hide, such as scope creep, skipped repo process (changelog, docs, knowledge files), progress chatter left in final messages, or tests that are thorough but bloated.
-2. Replace the `## Verdict` placeholder in `report.md` with your verdict.
-3. Reply to the user with a short summary: the verdict first, then a compact table (correctness, review accuracy, time, tokens, cost, judge scores per judge), the main qualitative differences the judges agreed on, and the caveats (sample size, self-judging, modes that differed between harnesses, contamination). Link the report path.
+2. Replace the `## Verdict` placeholder in `report.md` with your verdict. Keep it short (a few sentences or bullets; `**bold**` and `` `code` `` render in the HTML), then run `$B html --work <W>` so `report.html` shows it.
+3. Reply to the user with a short summary: the verdict first, then a compact table (correctness, review accuracy, time, tokens, cost, judge scores per judge), the main qualitative differences the judges agreed on, and the caveats (sample size, self-judging, modes that differed between harnesses, contamination). Link both reports as `file://` URLs with the absolute path (e.g. `file:///abs/work/report.html`), `report.html` first for a quick look.
 
 Weighting: objective correctness first (hidden tests, regressions, review accuracy). If those tie, efficiency (time, tokens, cost) and the qualitative criteria **both judges agree on** decide. A judge favoring its own model is expected; don't let one judge's overall score decide anything.
 

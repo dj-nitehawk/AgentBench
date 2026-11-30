@@ -12,6 +12,15 @@ An agent here is any combination of harness, model and effort. Examples: Opus in
 - **Quality.** Solutions are anonymized and shuffled, then cross-judged blind by one judge per model for code quality, scope, repo process (changelog, docs) and writing.
 - **Trends over time.** Every session is saved to the suite's history, which feeds time and cost estimates and baselines for later runs.
 
+## Sample report
+
+Each session ends with a one-screen `report.html` infographic next to the full `report.md`. This one was rendered from randomly generated data:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/sample-report-dark.png">
+  <img alt="Sample agent-bench infographic comparing two agents: verdict, per-agent scorecards, scoreboard, per-task results and judge criteria" src="docs/sample-report-light.png">
+</picture>
+
 ## Requirements
 
 - Claude Code (the skill is driven by Claude, which runs the script and writes the verdict).
@@ -62,7 +71,7 @@ Claude then walks through these steps:
 4. **Run.** Each arm works in its own shallow clone, with no remote and no future history. All arms of a task run at the same time so they share machine load.
 5. **Evaluate.** The hidden tests are applied on top of each agent's work and the hidden and regression commands are run.
 6. **Judge.** Blind cross-judging with anonymized packets.
-7. **Report.** A `report.md` and `results.json` are written to the work dir, with a verdict that leads with objective correctness, then efficiency, then the quality points the judges agreed on.
+7. **Report.** A `report.md`, `results.json` and `report.html` are written to the work dir. The verdict leads with objective correctness, then efficiency, then the quality points the judges agreed on. `report.html` is a self-contained, one-screen infographic of the key facts (verdict, per-agent scorecards, scoreboard, per-task results and judge criteria) that works offline.
 8. **Clean up.** Claude offers to delete the clones, which can take gigabytes. Logs, diffs, evaluation, judge output and the report are kept.
 
 By default each session's work dir is `<repo-parent>/agent-bench-runs/<suite>-<timestamp>/`.
@@ -86,6 +95,7 @@ $B run --work <work-dir>
 $B evaluate --work <work-dir>
 $B judge --work <work-dir>
 $B report --work <work-dir>
+$B html --work <work-dir>     # re-render report.html after editing the verdict in report.md
 $B clean --work <work-dir>
 ```
 
@@ -99,6 +109,7 @@ scripts/bench.py            the benchmark runner (stdlib-only Python)
 config/harnesses.json       adapters for each agent CLI
 references/suite-format.md  suite and work-dir file formats
 references/task-selection.md how fix and review tasks are chosen
+docs/                       sample report screenshots used in this readme
 suites/                     your benchmark suites (created on first use, gitignored)
 ```
 
